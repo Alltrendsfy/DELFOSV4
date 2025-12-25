@@ -43,9 +43,28 @@ import {
   payments,
   companies,
   backupHistory,
+  delfosPlans,
+  delfosFranchiseLeads,
+  delfosAuditLogs,
+  delfosCampaigns,
+  type DelfosPlan,
+  type DelfosFranchiseLead,
+  type InsertDelfosFranchiseLead,
+  type DelfosAuditLog,
+  type DelfosCampaign,
+  delfosClusters,
+  delfosAssets,
+  delfosMarketData,
+  type DelfosCluster,
+  type InsertDelfosCluster,
+  type DelfosAsset,
+  type InsertDelfosAsset,
+  type DelfosMarketData,
+  type InsertDelfosMarketData,
 } from "@shared/schema";
 import { db } from "./db";
 import { eq, and, or, desc, asc, sql, inArray } from "drizzle-orm";
+import { createHash } from "crypto";
 import { readFileSync } from "fs";
 import { join } from "path";
 
@@ -55,10 +74,10 @@ export interface IStorage {
   getUserByEmail(email: string): Promise<User | undefined>;
   upsertUser(user: UpsertUser): Promise<User>;
   getAllUsers(): Promise<User[]>;
-  createUser(userData: { 
+  createUser(userData: {
     email: string;
     username: string;
-    firstName: string; 
+    firstName: string;
     lastName: string;
     phone: string;
     role: 'admin' | 'gerente' | 'financeiro' | 'operacional' | 'visualizador';
@@ -82,7 +101,7 @@ export interface IStorage {
   updateUserRole(userId: string, role: 'admin' | 'gerente' | 'financeiro' | 'operacional' | 'visualizador'): Promise<User | undefined>;
   toggleUserStatus(userId: string, isActive: boolean): Promise<User | undefined>;
   updateUserPassword(userId: string, passwordHash: string, mustChangePassword: boolean): Promise<User | undefined>;
-  
+
   // User Cost Centers
   getUserCostCenters(userId: string): Promise<CostCenter[]>;
   setUserCostCenters(userId: string, costCenterIds: string[]): Promise<void>;
@@ -191,6 +210,33 @@ export interface IStorage {
   getAccountsReceivableWithoutCostCenter(userId: string, userRole: string): Promise<AccountsReceivable[]>;
   batchUpdatePayableCostCenter(userId: string, userRole: string, payableIds: string[], costCenterId: string): Promise<number>;
   batchUpdateReceivableCostCenter(userId: string, userRole: string, receivableIds: string[], costCenterId: string): Promise<number>;
+  batchUpdateReceivableCostCenter(userId: string, userRole: string, receivableIds: string[], costCenterId: string): Promise<number>;
+
+  // DELFOS V2 Methods
+  getDelfosPlans(): Promise<DelfosPlan[]>;
+  getDelfosPlan(id: string): Promise<DelfosPlan | undefined>;
+  createDelfosFranchiseLead(lead: InsertDelfosFranchiseLead): Promise<DelfosFranchiseLead>;
+  getDelfosFranchiseLeadByEmail(email: string): Promise<DelfosFranchiseLead | undefined>;
+  createDelfosAuditLog(log: any): Promise<DelfosAuditLog>;
+
+  // DELFOS V2 - Core Engines
+  createDelfosCluster(cluster: InsertDelfosCluster): Promise<DelfosCluster>;
+  getDelfosClusters(): Promise<DelfosCluster[]>;
+
+  createDelfosAsset(asset: InsertDelfosAsset): Promise<DelfosAsset>;
+  getDelfosAssets(): Promise<DelfosAsset[]>;
+  getDelfosAssetBySymbol(symbol: string): Promise<DelfosAsset | undefined>;
+
+  createDelfosMarketData(data: InsertDelfosMarketData): Promise<DelfosMarketData>;
+  getDelfosMarketData(assetId: string, limit?: number): Promise<DelfosMarketData[]>;
+
+  updateDelfosAssetRegime(assetId: string, regime: string, volatility: string): Promise<void>;
+
+  // Campaigns
+  createDelfosCampaign(campaign: any): Promise<DelfosCampaign>;
+  getDelfosCampaign(id: string): Promise<DelfosCampaign | undefined>;
+  getDelfosCampaignsByUser(userId: string): Promise<DelfosCampaign[]>;
+  getAllDelfosCampaigns(): Promise<DelfosCampaign[]>;
 }
 
 export interface BankStatementEntry {
@@ -264,7 +310,7 @@ export class DatabaseStorage implements IStorage {
   async upsertUser(userData: UpsertUser): Promise<User> {
     // First check if user exists by email (more reliable for OIDC)
     const existingByEmail = await db.select().from(users).where(eq(users.email, userData.email));
-    
+
     if (existingByEmail.length > 0) {
       // User exists with this email, update their data
       const [user] = await db
@@ -282,7 +328,7 @@ export class DatabaseStorage implements IStorage {
     } else {
       // Check by ID as fallback
       const existingById = await db.select().from(users).where(eq(users.id, userData.id!));
-      
+
       if (existingById.length > 0) {
         const [user] = await db
           .update(users)
@@ -311,10 +357,10 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(users).orderBy(desc(users.createdAt));
   }
 
-  async createUser(userData: { 
+  async createUser(userData: {
     email: string;
     username: string;
-    firstName: string; 
+    firstName: string;
     lastName: string;
     phone?: string;
     role: 'admin' | 'gerente' | 'financeiro' | 'operacional' | 'visualizador';
@@ -348,7 +394,7 @@ export class DatabaseStorage implements IStorage {
         authProvider: userData.authProvider || (userData.passwordHash ? 'local' : 'replit'),
       })
       .returning();
-    
+
     return user;
   }
 
@@ -467,7 +513,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(userCostCenters)
       .where(eq(userCostCenters.userId, userId));
-    
+
     if (userCostCenterLinks.length === 0) {
       return [];
     }
@@ -477,13 +523,13 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(costCenters)
       .where(sql`${costCenters.id} = ANY(${costCenterIds})`);
-    
+
     return centers;
   }
 
   async setUserCostCenters(userId: string, costCenterIds: string[]): Promise<void> {
     await db.delete(userCostCenters).where(eq(userCostCenters.userId, userId));
-    
+
     if (costCenterIds.length > 0) {
       const values = costCenterIds.map(costCenterId => ({
         userId,
@@ -508,12 +554,12 @@ export class DatabaseStorage implements IStorage {
     if (userRole === 'admin' || userRole === 'gerente') {
       return null;
     }
-    
+
     const links = await db
       .select()
       .from(userCostCenters)
       .where(eq(userCostCenters.userId, userId));
-    
+
     return links.map(link => link.costCenterId);
   }
 
@@ -522,17 +568,17 @@ export class DatabaseStorage implements IStorage {
     if (userRole === 'admin' || userRole === 'gerente') {
       return true;
     }
-    
+
     // Allow null cost center (optional field)
     if (!costCenterId) {
       return true;
     }
-    
+
     const allowedCenters = await this.getUserAllowedCostCenters(userId, userRole);
     if (allowedCenters === null) {
       return true;
     }
-    
+
     return allowedCenters.includes(costCenterId);
   }
 
@@ -563,18 +609,18 @@ export class DatabaseStorage implements IStorage {
   async updateBankAccount(id: string, userId: string, data: Partial<InsertBankAccount>, userRole?: string): Promise<BankAccount | undefined> {
     // Admin and gerente can update any bank account
     const isAdminOrManager = userRole === 'admin' || userRole === 'gerente';
-    
+
     // Get current account to check if initialBalance changed
     const [currentAccount] = await db.select().from(bankAccounts).where(eq(bankAccounts.id, id));
     if (!currentAccount) {
       return undefined;
     }
-    
+
     // Check access
     if (!isAdminOrManager && currentAccount.userId !== userId) {
       return undefined;
     }
-    
+
     // If initialBalance is being changed, recalculate the current balance
     let updateData: any = { ...data, updatedAt: new Date() };
     if (isAdminOrManager && data.initialBalance !== undefined && data.initialBalance !== currentAccount.initialBalance) {
@@ -585,7 +631,7 @@ export class DatabaseStorage implements IStorage {
       const newBalance = (currentBalance + difference).toFixed(2);
       updateData.balance = newBalance;
     }
-    
+
     const [updated] = await db
       .update(bankAccounts)
       .set(updateData)
@@ -599,11 +645,11 @@ export class DatabaseStorage implements IStorage {
     const [payables] = await db.select({ count: sql<number>`count(*)::int` })
       .from(accountsPayable)
       .where(and(eq(accountsPayable.bankAccountId, id), eq(accountsPayable.userId, userId)));
-    
+
     const [receivables] = await db.select({ count: sql<number>`count(*)::int` })
       .from(accountsReceivable)
       .where(and(eq(accountsReceivable.bankAccountId, id), eq(accountsReceivable.userId, userId)));
-    
+
     const [transfers] = await db.select({ count: sql<number>`count(*)::int` })
       .from(bankTransfers)
       .where(and(
@@ -613,13 +659,13 @@ export class DatabaseStorage implements IStorage {
         ),
         eq(bankTransfers.userId, userId)
       ));
-    
+
     const totalTransactions = (payables?.count || 0) + (receivables?.count || 0) + (transfers?.count || 0);
-    
+
     if (totalTransactions > 0) {
       throw new Error(`Não é possível excluir esta conta bancária porque ela possui ${totalTransactions} transação(ões) associada(s). Remova as transações antes de excluir a conta.`);
     }
-    
+
     const result = await db.delete(bankAccounts).where(and(eq(bankAccounts.id, id), eq(bankAccounts.userId, userId)));
     return result.rowCount ? result.rowCount > 0 : false;
   }
@@ -627,10 +673,10 @@ export class DatabaseStorage implements IStorage {
   // Accounts Payable
   async getAccountsPayable(userId: string, userRole?: string, costCenterId?: string): Promise<AccountsPayable[]> {
     const allowedCostCenters = await this.getUserAllowedCostCenters(userId, userRole || '');
-    
+
     // Build base conditions array
     const conditions: any[] = [];
-    
+
     // Add cost center filter if specific center selected
     if (costCenterId) {
       conditions.push(eq(accountsPayable.costCenterId, costCenterId));
@@ -642,13 +688,13 @@ export class DatabaseStorage implements IStorage {
       return [];
     }
     // If allowedCostCenters is null (admin/gerente) and no specific costCenterId, no filter needed
-    
+
     if (conditions.length > 0) {
       return await db.select().from(accountsPayable)
         .where(and(...conditions))
         .orderBy(desc(accountsPayable.dueDate));
     }
-    
+
     return await db.select().from(accountsPayable).orderBy(desc(accountsPayable.dueDate));
   }
 
@@ -657,7 +703,7 @@ export class DatabaseStorage implements IStorage {
     const whereClause = (userRole === 'admin' || userRole === 'gerente')
       ? eq(accountsPayable.id, id)
       : and(eq(accountsPayable.id, id), eq(accountsPayable.userId, userId));
-    
+
     const [account] = await db.select().from(accountsPayable).where(whereClause);
     return account;
   }
@@ -671,24 +717,24 @@ export class DatabaseStorage implements IStorage {
     if (accounts.length === 0) {
       return [];
     }
-    
+
     // Use transaction to ensure atomicity
     return await db.transaction(async (tx) => {
       // Insert first installment
       const [firstAccount] = await tx.insert(accountsPayable).values(accounts[0]).returning();
       const allCreated: AccountsPayable[] = [firstAccount];
-      
+
       // Insert remaining installments with parent reference
       if (accounts.length > 1) {
         const remainingAccounts = accounts.slice(1).map(acc => ({
           ...acc,
           recurrenceParentId: firstAccount.id,
         }));
-        
+
         const remaining = await tx.insert(accountsPayable).values(remainingAccounts).returning();
         allCreated.push(...remaining);
       }
-      
+
       return allCreated;
     });
   }
@@ -698,7 +744,7 @@ export class DatabaseStorage implements IStorage {
     const whereClause = (userRole === 'admin' || userRole === 'gerente')
       ? eq(accountsPayable.id, id)
       : and(eq(accountsPayable.id, id), eq(accountsPayable.userId, userId));
-    
+
     const [updated] = await db
       .update(accountsPayable)
       .set({ ...data, updatedAt: new Date() })
@@ -715,10 +761,10 @@ export class DatabaseStorage implements IStorage {
   // Accounts Receivable
   async getAccountsReceivable(userId: string, userRole?: string, costCenterId?: string): Promise<AccountsReceivable[]> {
     const allowedCostCenters = await this.getUserAllowedCostCenters(userId, userRole || '');
-    
+
     // Build base conditions array
     const conditions: any[] = [];
-    
+
     // Add cost center filter if specific center selected
     if (costCenterId) {
       conditions.push(eq(accountsReceivable.costCenterId, costCenterId));
@@ -730,13 +776,13 @@ export class DatabaseStorage implements IStorage {
       return [];
     }
     // If allowedCostCenters is null (admin/gerente) and no specific costCenterId, no filter needed
-    
+
     if (conditions.length > 0) {
       return await db.select().from(accountsReceivable)
         .where(and(...conditions))
         .orderBy(desc(accountsReceivable.dueDate));
     }
-    
+
     return await db.select().from(accountsReceivable).orderBy(desc(accountsReceivable.dueDate));
   }
 
@@ -760,24 +806,24 @@ export class DatabaseStorage implements IStorage {
     if (accounts.length === 0) {
       return [];
     }
-    
+
     // Use transaction to ensure atomicity
     return await db.transaction(async (tx) => {
       // Insert first installment
       const [firstAccount] = await tx.insert(accountsReceivable).values(accounts[0]).returning();
       const allCreated: AccountsReceivable[] = [firstAccount];
-      
+
       // Insert remaining installments with parent reference
       if (accounts.length > 1) {
         const remainingAccounts = accounts.slice(1).map(acc => ({
           ...acc,
           parentReceivableId: firstAccount.id,
         }));
-        
+
         const remaining = await tx.insert(accountsReceivable).values(remainingAccounts).returning();
         allCreated.push(...remaining);
       }
-      
+
       return allCreated;
     });
   }
@@ -803,13 +849,13 @@ export class DatabaseStorage implements IStorage {
       if (existing.status === 'pago') {
         const protectedFields = ['amountReceived', 'status', 'recurrenceType', 'recurrenceCount', 'recurrenceStartDate', 'recurrenceEndDate', 'recurrenceNextDate', 'recurrenceStatus'];
         const attemptedProtectedFields = protectedFields.filter(field => data[field as keyof typeof data] !== undefined);
-        
+
         if (attemptedProtectedFields.length > 0) {
           throw new Error("Não é possível alterar campos protegidos de uma conta que já foi paga");
         }
-        
+
         const { amountReceived, status, recurrenceType, recurrenceCount, recurrenceStartDate, recurrenceEndDate, recurrenceNextDate, recurrenceStatus, ...allowedData } = data;
-        
+
         // Only update allowed fields for paid accounts
         const [updated] = await db
           .update(accountsReceivable)
@@ -911,34 +957,34 @@ export class DatabaseStorage implements IStorage {
   async importChartOfAccounts(userId: string, types?: string[]): Promise<{ created: number; skipped: number; accounts: ChartOfAccounts[] }> {
     const seedPath = join(process.cwd(), 'server', 'dre-seed.json');
     const seedData = JSON.parse(readFileSync(seedPath, 'utf-8'));
-    
+
     let accountsToImport = seedData.accounts;
     if (types && types.length > 0) {
       accountsToImport = seedData.accounts.filter((a: any) => types.includes(a.type));
     }
-    
+
     const existingAccounts = await this.getChartOfAccounts(userId);
     const existingCodes = new Set(existingAccounts.map(a => a.code));
-    
+
     const codeToIdMap = new Map<string, string>();
     existingAccounts.forEach(acc => codeToIdMap.set(acc.code, acc.id));
-    
+
     const parentCodes = new Set(
       accountsToImport
         .map((a: any) => a.parentCode)
         .filter((code: string | undefined) => code !== undefined)
     );
-    
+
     const createdAccounts: ChartOfAccounts[] = [];
     let created = 0;
     let skipped = 0;
-    
+
     for (const seedAccount of accountsToImport) {
       if (existingCodes.has(seedAccount.code)) {
         skipped++;
         continue;
       }
-      
+
       let parentId: string | null = null;
       if (seedAccount.parentCode) {
         parentId = codeToIdMap.get(seedAccount.parentCode) || null;
@@ -946,10 +992,10 @@ export class DatabaseStorage implements IStorage {
           console.warn(`Parent account ${seedAccount.parentCode} not found for ${seedAccount.code}`);
         }
       }
-      
+
       const isParent = parentCodes.has(seedAccount.code);
       const nature = isParent ? 'sintetica' : 'analitica';
-      
+
       const newAccount = await this.createChartAccount({
         userId,
         code: seedAccount.code,
@@ -958,12 +1004,12 @@ export class DatabaseStorage implements IStorage {
         nature: nature as 'analitica' | 'sintetica',
         parentId,
       });
-      
+
       codeToIdMap.set(newAccount.code, newAccount.id);
       createdAccounts.push(newAccount);
       created++;
     }
-    
+
     return { created, skipped, accounts: createdAccounts };
   }
 
@@ -987,36 +1033,36 @@ export class DatabaseStorage implements IStorage {
     if (centerId === proposedParentId) {
       return true;
     }
-    
+
     // Walk up the parent chain from proposedParentId
     let currentId: string | null = proposedParentId;
     const visited = new Set<string>();
-    
+
     while (currentId) {
       // Prevent infinite loops
       if (visited.has(currentId)) {
         return true;
       }
       visited.add(currentId);
-      
+
       // If we reach the center we're trying to update, we have a cycle
       if (currentId === centerId) {
         return true;
       }
-      
+
       // Get parent of current node
       const [current] = await db
         .select({ parentId: costCenters.parentId })
         .from(costCenters)
         .where(and(eq(costCenters.id, currentId), eq(costCenters.userId, userId)));
-      
+
       if (!current) {
         break; // Parent not found, no cycle
       }
-      
+
       currentId = current.parentId;
     }
-    
+
     return false;
   }
 
@@ -1035,7 +1081,7 @@ export class DatabaseStorage implements IStorage {
         throw new Error("Não é possível definir este centro de custo como pai porque criaria uma referência circular na hierarquia.");
       }
     }
-    
+
     const [updated] = await db
       .update(costCenters)
       .set({ ...data, updatedAt: new Date() })
@@ -1049,37 +1095,37 @@ export class DatabaseStorage implements IStorage {
     const [children] = await db.select({ count: sql<number>`count(*)::int` })
       .from(costCenters)
       .where(and(eq(costCenters.parentId, id), eq(costCenters.userId, userId)));
-    
+
     if ((children?.count || 0) > 0) {
       throw new Error(`Não é possível excluir este centro de custo porque ele possui ${children.count} centro(s) de custo filho(s). Remova ou reatribua os centros filhos antes de excluir.`);
     }
-    
+
     // Check cost allocations (rateio) - these are the main way cost centers are used
     const [allocations] = await db.select({ count: sql<number>`count(*)::int` })
       .from(costAllocations)
       .where(and(eq(costAllocations.costCenterId, id), eq(costAllocations.userId, userId)));
-    
+
     if ((allocations?.count || 0) > 0) {
       throw new Error(`Não é possível excluir este centro de custo porque ele possui ${allocations.count} rateio(s) de custo associado(s). Remova os rateios antes de excluir o centro de custo.`);
     }
-    
+
     // Check if the cost center has any associated payables or receivables
     const [payables] = await db.select({ count: sql<number>`count(*)::int` })
       .from(accountsPayable)
       .where(and(eq(accountsPayable.costCenterId, id), eq(accountsPayable.userId, userId)));
-    
+
     if ((payables?.count || 0) > 0) {
       throw new Error(`Não é possível excluir este centro de custo porque ele possui ${payables.count} conta(s) a pagar associada(s). Remova as contas antes de excluir o centro de custo.`);
     }
-    
+
     const [receivables] = await db.select({ count: sql<number>`count(*)::int` })
       .from(accountsReceivable)
       .where(and(eq(accountsReceivable.costCenterId, id), eq(accountsReceivable.userId, userId)));
-    
+
     if ((receivables?.count || 0) > 0) {
       throw new Error(`Não é possível excluir este centro de custo porque ele possui ${receivables.count} conta(s) a receber associada(s). Remova as contas antes de excluir o centro de custo.`);
     }
-    
+
     const result = await db.delete(costCenters).where(and(eq(costCenters.id, id), eq(costCenters.userId, userId)));
     return result.rowCount ? result.rowCount > 0 : false;
   }
@@ -1107,7 +1153,7 @@ export class DatabaseStorage implements IStorage {
 
     // 3. Fetch both accounts - admin/gerente can access any account
     let fromAccount, toAccount;
-    
+
     if (userRole === 'admin' || userRole === 'gerente') {
       [fromAccount] = await db.select().from(bankAccounts).where(eq(bankAccounts.id, transfer.fromAccountId));
       [toAccount] = await db.select().from(bankAccounts).where(eq(bankAccounts.id, transfer.toAccountId));
@@ -1192,9 +1238,9 @@ export class DatabaseStorage implements IStorage {
     }
 
     // Get all involved accounts
-    const accountsChanged = newFromAccountId !== originalTransfer.fromAccountId || 
-                           newToAccountId !== originalTransfer.toAccountId ||
-                           newAmount !== originalAmount;
+    const accountsChanged = newFromAccountId !== originalTransfer.fromAccountId ||
+      newToAccountId !== originalTransfer.toAccountId ||
+      newAmount !== originalAmount;
 
     if (accountsChanged) {
       // Reverse original transfer
@@ -1550,7 +1596,7 @@ export class DatabaseStorage implements IStorage {
 
   async processRecurrences(userId: string): Promise<{ payablesGenerated: number; receivablesGenerated: number }> {
     const today = new Date().toISOString().split('T')[0];
-    
+
     // Get all active recurrences for payables
     const activePayables = await db
       .select()
@@ -1829,7 +1875,7 @@ export class DatabaseStorage implements IStorage {
   async upsertCompany(companyData: InsertCompany & { userId: string }): Promise<Company> {
     // Check if company already exists for this user
     const existing = await this.getCompany(companyData.userId);
-    
+
     if (existing) {
       // Update existing company
       const [updated] = await db
@@ -1861,15 +1907,15 @@ export class DatabaseStorage implements IStorage {
     // Get bank account initial balance
     const [bankAccount] = await db.select().from(bankAccounts)
       .where(eq(bankAccounts.id, bankAccountId));
-    
+
     if (!bankAccount) {
       return [];
     }
-    
+
     // Add initial balance entry as the first line
     const initialBalanceDate = bankAccount.initialBalanceDate || startDate;
     const initialBalance = parseFloat(bankAccount.initialBalance || '0');
-    
+
     entries.push({
       date: initialBalanceDate,
       type: 'C' as 'C' | 'D',
@@ -1917,27 +1963,27 @@ export class DatabaseStorage implements IStorage {
       chartAccount: chartOfAccounts,
       costCenter: costCenters,
     })
-    .from(payments)
-    .leftJoin(accountsPayable, and(
-      eq(payments.transactionType, sql`'payable'`),
-      eq(payments.transactionId, accountsPayable.id)
-    ))
-    .leftJoin(accountsReceivable, and(
-      eq(payments.transactionType, sql`'receivable'`),
-      eq(payments.transactionId, accountsReceivable.id)
-    ))
-    .leftJoin(suppliers, eq(accountsPayable.supplierId, suppliers.id))
-    .leftJoin(customers, eq(accountsReceivable.customerId, customers.id))
-    .leftJoin(chartOfAccounts, sql`${chartOfAccounts.id} = COALESCE(${accountsPayable.accountId}, ${accountsReceivable.accountId})`)
-    .leftJoin(costCenters, sql`${costCenters.id} = COALESCE(${accountsPayable.costCenterId}, ${accountsReceivable.costCenterId})`)
-    .where(and(...baseConditions));
+      .from(payments)
+      .leftJoin(accountsPayable, and(
+        eq(payments.transactionType, sql`'payable'`),
+        eq(payments.transactionId, accountsPayable.id)
+      ))
+      .leftJoin(accountsReceivable, and(
+        eq(payments.transactionType, sql`'receivable'`),
+        eq(payments.transactionId, accountsReceivable.id)
+      ))
+      .leftJoin(suppliers, eq(accountsPayable.supplierId, suppliers.id))
+      .leftJoin(customers, eq(accountsReceivable.customerId, customers.id))
+      .leftJoin(chartOfAccounts, sql`${chartOfAccounts.id} = COALESCE(${accountsPayable.accountId}, ${accountsReceivable.accountId})`)
+      .leftJoin(costCenters, sql`${costCenters.id} = COALESCE(${accountsPayable.costCenterId}, ${accountsReceivable.costCenterId})`)
+      .where(and(...baseConditions));
 
     // Process payments
     for (const row of paymentsData) {
       const payment = row.payment;
       const transaction = row.payable || row.receivable;
       const entity = row.supplier || row.customer;
-      
+
       if (!transaction) continue;
 
       entries.push({
@@ -1966,21 +2012,21 @@ export class DatabaseStorage implements IStorage {
       },
       toAccount: sql`to_acc`.as('toAccount'),
     })
-    .from(bankTransfers)
-    .leftJoin(bankAccounts, eq(bankTransfers.fromAccountId, bankAccounts.id))
-    .leftJoin(sql`${bankAccounts} as to_acc`, sql`${bankTransfers.toAccountId} = to_acc.id`)
-    .where(and(
-      eq(bankTransfers.userId, userId),
-      sql`(${bankTransfers.fromAccountId} = ${bankAccountId} OR ${bankTransfers.toAccountId} = ${bankAccountId})`,
-      sql`${bankTransfers.transferDate} >= ${startDate}`,
-      sql`${bankTransfers.transferDate} <= ${endDate}`
-    ));
+      .from(bankTransfers)
+      .leftJoin(bankAccounts, eq(bankTransfers.fromAccountId, bankAccounts.id))
+      .leftJoin(sql`${bankAccounts} as to_acc`, sql`${bankTransfers.toAccountId} = to_acc.id`)
+      .where(and(
+        eq(bankTransfers.userId, userId),
+        sql`(${bankTransfers.fromAccountId} = ${bankAccountId} OR ${bankTransfers.toAccountId} = ${bankAccountId})`,
+        sql`${bankTransfers.transferDate} >= ${startDate}`,
+        sql`${bankTransfers.transferDate} <= ${endDate}`
+      ));
 
     // Process transfers
     for (const row of transfersData) {
       const transfer = row.transfer;
       const isOutgoing = transfer.fromAccountId === bankAccountId;
-      
+
       entries.push({
         date: transfer.transferDate,
         type: isOutgoing ? 'D' : 'C',
@@ -2013,7 +2059,7 @@ export class DatabaseStorage implements IStorage {
       if (entry.transactionId === 'initial-balance') {
         continue;
       }
-      
+
       const amount = parseFloat(entry.amount);
       if (entry.type === 'C') {
         runningBalance += amount;
@@ -2034,28 +2080,28 @@ export class DatabaseStorage implements IStorage {
   // Delete all transactions (preserving master data)
   async deleteAllTransactions(userId: string): Promise<void> {
     // Delete in correct order to respect foreign key constraints
-    
+
     // 1. Delete cost allocations
     await db.delete(costAllocations).where(eq(costAllocations.userId, userId));
-    
+
     // 2. Delete payments
     await db.delete(payments).where(eq(payments.userId, userId));
-    
+
     // 3. Delete bank transfers
     await db.delete(bankTransfers).where(eq(bankTransfers.userId, userId));
-    
+
     // 4. Delete accounts payable
     await db.delete(accountsPayable).where(eq(accountsPayable.userId, userId));
-    
+
     // 5. Delete accounts receivable
     await db.delete(accountsReceivable).where(eq(accountsReceivable.userId, userId));
-    
+
     // 6. Delete activities
     await db.delete(activities).where(eq(activities.userId, userId));
-    
+
     // 7. Reset bank account balances
     await db.update(bankAccounts)
-      .set({ 
+      .set({
         currentBalance: '0.00',
         updatedAt: new Date()
       })
@@ -2130,7 +2176,7 @@ export class DatabaseStorage implements IStorage {
       'users', 'companies', 'userCostCenters', 'backupHistory'
     ];
 
-    const totalRecords = 
+    const totalRecords =
       suppliersData.length + customersData.length + chartOfAccountsData.length +
       costCentersData.length + bankAccountsData.length + accountsPayableData.length +
       accountsReceivableData.length + bankTransfersData.length + costAllocationsData.length +
@@ -2167,25 +2213,25 @@ export class DatabaseStorage implements IStorage {
 
   async getAccountsPayableWithoutCostCenter(userId: string, userRole: string): Promise<AccountsPayable[]> {
     const isAdminOrManager = userRole === 'admin' || userRole === 'gerente';
-    
+
     if (isAdminOrManager) {
       return await db.select().from(accountsPayable)
         .where(sql`${accountsPayable.costCenterId} IS NULL`)
         .orderBy(desc(accountsPayable.dueDate));
     }
-    
+
     return [];
   }
 
   async getAccountsReceivableWithoutCostCenter(userId: string, userRole: string): Promise<AccountsReceivable[]> {
     const isAdminOrManager = userRole === 'admin' || userRole === 'gerente';
-    
+
     if (isAdminOrManager) {
       return await db.select().from(accountsReceivable)
         .where(sql`${accountsReceivable.costCenterId} IS NULL`)
         .orderBy(desc(accountsReceivable.dueDate));
     }
-    
+
     return [];
   }
 
@@ -2200,7 +2246,7 @@ export class DatabaseStorage implements IStorage {
     }
 
     const result = await db.update(accountsPayable)
-      .set({ 
+      .set({
         costCenterId,
         updatedAt: new Date()
       })
@@ -2221,7 +2267,7 @@ export class DatabaseStorage implements IStorage {
     }
 
     const result = await db.update(accountsReceivable)
-      .set({ 
+      .set({
         costCenterId,
         updatedAt: new Date()
       })
@@ -2229,6 +2275,120 @@ export class DatabaseStorage implements IStorage {
       .returning();
 
     return result.length;
+  }
+
+  // DELFOS V2 Implementation
+  async getDelfosPlans(): Promise<DelfosPlan[]> {
+    return await db.select().from(delfosPlans).where(eq(delfosPlans.isActive, true));
+  }
+
+  async getDelfosPlan(id: string): Promise<DelfosPlan | undefined> {
+    const [plan] = await db.select().from(delfosPlans).where(eq(delfosPlans.id, id));
+    return plan;
+  }
+
+  async createDelfosFranchiseLead(lead: InsertDelfosFranchiseLead): Promise<DelfosFranchiseLead> {
+    const [created] = await db.insert(delfosFranchiseLeads).values(lead).returning();
+    return created;
+  }
+
+  async getDelfosFranchiseLeadByEmail(email: string): Promise<DelfosFranchiseLead | undefined> {
+    const [lead] = await db.select().from(delfosFranchiseLeads).where(eq(delfosFranchiseLeads.email, email));
+    return lead;
+  }
+
+  async createDelfosAuditLog(log: any): Promise<DelfosAuditLog> {
+    // 1. Get the last log to establish the chain
+    const [lastLog] = await db
+      .select()
+      .from(delfosAuditLogs)
+      .orderBy(desc(delfosAuditLogs.timestamp))
+      .limit(1);
+
+    const previousHash = lastLog ? lastLog.hash : "GENESIS_HASH";
+
+    // 2. Calculate new hash
+    // Hash = SHA256(previousHash + timestamp + actorId + action + details)
+    const content = `${previousHash}${new Date().toISOString()}${log.actorId}${log.action}${JSON.stringify(log.details)}`;
+    const hash = createHash("sha256").update(content).digest("hex");
+
+    const logWithHash = {
+      ...log,
+      previousHash,
+      hash,
+      timestamp: new Date(), // Ensure timestamp is set here for consistency
+    };
+
+    const [created] = await db.insert(delfosAuditLogs).values(logWithHash).returning();
+    return created;
+  }
+
+  // DELFOS V2 - Core Engines
+  async createDelfosCluster(cluster: InsertDelfosCluster): Promise<DelfosCluster> {
+    const [created] = await db.insert(delfosClusters).values(cluster).returning();
+    return created;
+  }
+
+  async getDelfosClusters(): Promise<DelfosCluster[]> {
+    return await db.select().from(delfosClusters);
+  }
+
+  async createDelfosAsset(asset: InsertDelfosAsset): Promise<DelfosAsset> {
+    const [created] = await db.insert(delfosAssets).values(asset).returning();
+    return created;
+  }
+
+  async getDelfosAssets(): Promise<DelfosAsset[]> {
+    return await db.select().from(delfosAssets).where(eq(delfosAssets.isActive, true));
+  }
+
+  async getDelfosAssetBySymbol(symbol: string): Promise<DelfosAsset | undefined> {
+    const [asset] = await db.select().from(delfosAssets).where(eq(delfosAssets.symbol, symbol));
+    return asset;
+  }
+
+  async createDelfosMarketData(data: InsertDelfosMarketData): Promise<DelfosMarketData> {
+    const [created] = await db.insert(delfosMarketData).values(data).returning();
+    return created;
+  }
+
+  async getDelfosMarketData(assetId: string, limit: number = 100): Promise<DelfosMarketData[]> {
+    return await db
+      .select()
+      .from(delfosMarketData)
+      .where(eq(delfosMarketData.assetId, assetId))
+      .orderBy(desc(delfosMarketData.timestamp))
+      .limit(limit);
+  }
+
+  async updateDelfosAssetRegime(assetId: string, regime: "low" | "normal" | "high" | "extreme", volatility: string): Promise<void> {
+    await db
+      .update(delfosAssets)
+      .set({
+        currentRegime: regime,
+        currentVolatility: volatility,
+        lastRegimeUpdate: new Date()
+      })
+      .where(eq(delfosAssets.id, assetId));
+  }
+
+  // Campaigns
+  async createDelfosCampaign(campaign: any): Promise<DelfosCampaign> {
+    const [created] = await db.insert(delfosCampaigns).values(campaign).returning();
+    return created;
+  }
+
+  async getDelfosCampaign(id: string): Promise<DelfosCampaign | undefined> {
+    const [campaign] = await db.select().from(delfosCampaigns).where(eq(delfosCampaigns.id, id));
+    return campaign;
+  }
+
+  async getDelfosCampaignsByUser(userId: string): Promise<DelfosCampaign[]> {
+    return await db.select().from(delfosCampaigns).where(eq(delfosCampaigns.userId, userId));
+  }
+
+  async getAllDelfosCampaigns(): Promise<DelfosCampaign[]> {
+    return await db.select().from(delfosCampaigns);
   }
 }
 

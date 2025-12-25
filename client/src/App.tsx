@@ -31,6 +31,9 @@ import Settings from "@/pages/settings";
 import Backup from "@/pages/backup";
 import BatchCostCenter from "@/pages/batch-cost-center";
 import NotFound from "@/pages/not-found";
+import DelfosLandingPage from "@/pages/delfos-landing";
+import { MasterDashboard } from "@/components/delfos/MasterDashboard";
+import { FranchiseDashboard } from "@/components/delfos/FranchiseDashboard";
 import zenithLogo from "@assets/logo zenith erp_1763561150551.jpeg";
 
 function Router() {
@@ -52,6 +55,7 @@ function Router() {
   if (!isAuthenticated) {
     return (
       <Switch>
+        <Route path="/delfos" component={DelfosLandingPage} />
         <Route path="/login" component={Login} />
         <Route path="/change-password" component={ChangePassword} />
         <Route>
@@ -80,9 +84,9 @@ function Router() {
           <header className="flex h-14 items-center gap-4 border-b bg-background px-4 lg:h-16 lg:px-6">
             <SidebarTrigger data-testid="button-sidebar-toggle" />
             <div className="flex items-center gap-2 lg:hidden">
-              <img 
-                src={zenithLogo} 
-                alt="Zenith ERP" 
+              <img
+                src={zenithLogo}
+                alt="Zenith ERP"
                 className="h-8 w-auto"
               />
             </div>
@@ -91,6 +95,7 @@ function Router() {
           </header>
           <main className="flex-1 overflow-auto pb-20 lg:pb-0">
             <Switch>
+              <Route path="/delfos" component={DelfosLandingPage} />
               <Route path="/" component={Dashboard} />
               <Route path="/accounts-payable" component={AccountsPayable} />
               <Route path="/accounts-payable-reports" component={AccountsPayableReports} />

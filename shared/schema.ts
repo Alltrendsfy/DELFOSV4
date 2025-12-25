@@ -798,6 +798,255 @@ export const insertBackupHistorySchema = createInsertSchema(backupHistory).omit(
 });
 
 export type BackupHistory = typeof backupHistory.$inferSelect;
+
+// -----------------------------------------------------------------------------
+// DELFOS V2 - CORE SCHEMA
+// -----------------------------------------------------------------------------
+
+// Enums
+export const delfosPersonaEnum = pgEnum('delfos_persona', ['franqueadora', 'master', 'franquia']);
+export const delfosPlanTypeEnum = pgEnum('delfos_plan_type', ['starter', 'pro', 'enterprise', 'full']);
+export const delfosLeadStatusEnum = pgEnum('delfos_lead_status', ['pending', 'pre_approved', 'approved', 'rejected']);
+export const delfosCampaignStatusEnum = pgEnum('delfos_campaign_status', ['draft', 'active', 'paused', 'closed', 'circuit_breaker']);
+export const delfosRiskProfileEnum = pgEnum('delfos_risk_profile', ['conservador', 'moderado', 'agressivo', 'super_agressivo', 'full']);
+export const delfosVolatilityRegimeEnum = pgEnum('delfos_volatility_regime', ['low', 'normal', 'high', 'extreme']);
+
+// 1. Plans (Planos de Franquia) - Single Source of Truth for Limits & Fees
+export const delfosPlans = pgTable("delfos_plans", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  name: varchar("name", { length: 100 }).notNull(),
+  type: delfosPlanTypeEnum("type").notNull().unique(),
+  franchiseFee: decimal("franchise_fee", { precision: 15, scale: 2 }).notNull(),
+  monthlyFee: decimal("monthly_fee", { precision: 15, scale: 2 }).notNull(),
+  royaltyPct: decimal("royalty_pct", { precision: 5, scale: 2 }).notNull(), // % sobre lucro
+
+  // Hard Limits (Governance)
+  maxCampaigns: integer("max_campaigns").notNull().default(1),
+  maxCapitalPerCampaign: decimal("max_capital_per_campaign", { precision: 15, scale: 2 }).notNull(),
+  allowedRiskProfiles: text("allowed_risk_profiles").array().notNull(), // ['conservador', 'moderado']
+  maxRbm: decimal("max_rbm", { precision: 4, scale: 2 }).notNull().default('1.00'), // Risk Budget Multiplier Limit
+
+  isActive: boolean("is_active").default(true),
+  features: jsonb("features"), // UI display features
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const delfosPlansRelations = relations(delfosPlans, ({ many }) => ({
+  leads: many(delfosFranchiseLeads),
+}));
+
+export type DelfosPlan = typeof delfosPlans.$inferSelect;
+
+// 2. Franchise Leads (Cadastro Landing Page) - The Contract
+export const delfosFranchiseLeads = pgTable("delfos_franchise_leads", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  planId: varchar("plan_id").references(() => delfosPlans.id),
+
+  // Personal/Corporate Data
+  type: personTypeEnum("type").notNull(), // fisica/juridica
+  name: varchar("name", { length: 255 }).notNull(),
+  email: varchar("email", { length: 255 }).notNull(),
+  phone: varchar("phone", { length: 50 }).notNull(),
+  document: varchar("document", { length: 50 }).notNull(), // CPF/CNPJ
+
+  // Address
+  cep: varchar("cep", { length: 20 }),
+  address: varchar("address", { length: 500 }),
+  city: varchar("city", { length: 100 }),
+  state: varchar("state", { length: 5 }),
+
+  // Legal & Compliance (Hard Evidence)
+  status: delfosLeadStatusEnum("status").default('pending'),
+  contractAcceptedAt: timestamp("contract_accepted_at"),
+  contractHash: varchar("contract_hash", { length: 255 }), // SHA-256 of the accepted terms
+  ipAddress: varchar("ip_address", { length: 50 }),
+  userAgent: text("user_agent"),
+
+  // Payment
+  paymentStatus: transactionStatusEnum("payment_status").default('pendente'),
+  paymentMethod: paymentMethodEnum("payment_method"),
+
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const delfosFranchiseLeadsRelations = relations(delfosFranchiseLeads, ({ one }) => ({
+  plan: one(delfosPlans, {
+    fields: [delfosFranchiseLeads.planId],
+    references: [delfosPlans.id],
+  }),
+}));
+
+export type DelfosFranchiseLead = typeof delfosFranchiseLeads.$inferSelect;
+export const insertDelfosFranchiseLeadSchema = createInsertSchema(delfosFranchiseLeads).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type InsertDelfosFranchiseLead = z.infer<typeof insertDelfosFranchiseLeadSchema>;
+
+// 3. Audit Logs (Immutable) - The "Black Box"
+export const delfosAuditLogs = pgTable("delfos_audit_logs", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  timestamp: timestamp("timestamp").defaultNow().notNull(),
+
+  actorType: delfosPersonaEnum("actor_type").notNull(), // Quem fez?
+  actorId: varchar("actor_id").notNull(), // ID do User ou System
+
+  action: varchar("action", { length: 100 }).notNull(), // ex: 'CAMPAIGN_START', 'ORDER_SUBMIT'
+  targetEntity: varchar("target_entity", { length: 100 }), // ex: 'campaign_123'
+
+  details: jsonb("details"), // Dados completos da ação
+
+  // Security
+  hash: varchar("hash", { length: 255 }).notNull(), // Hash do registro anterior + atual (Blockchain-like)
+  previousHash: varchar("previous_hash", { length: 255 }),
+  signature: varchar("signature", { length: 500 }), // Assinatura digital (opcional)
+});
+
+export type DelfosAuditLog = typeof delfosAuditLogs.$inferSelect;
+
+// 4. Campaigns (Multi-Campaign Architecture)
+export const delfosCampaigns = pgTable("delfos_campaigns", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: varchar("user_id").notNull().references(() => users.id), // Owner
+  planId: varchar("plan_id").references(() => delfosPlans.id),
+
+  name: varchar("name", { length: 100 }).notNull(),
+  status: delfosCampaignStatusEnum("status").default('draft'),
+  riskProfile: delfosRiskProfileEnum("risk_profile").notNull(),
+
+  // Capital Isolation
+  allocatedCapital: decimal("allocated_capital", { precision: 15, scale: 2 }).notNull(),
+  currentEquity: decimal("current_equity", { precision: 15, scale: 2 }).notNull(),
+
+  // Risk State (Updated by Risk Engine)
+  currentDrawdownPct: decimal("current_drawdown_pct", { precision: 5, scale: 2 }).default('0.00'),
+  highWaterMark: decimal("high_water_mark", { precision: 15, scale: 2 }),
+
+  // Timestamps
+  startedAt: timestamp("started_at"),
+  endedAt: timestamp("ended_at"),
+  lastRebalanceAt: timestamp("last_rebalance_at"),
+  lastAuditAt: timestamp("last_audit_at"),
+
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type DelfosCampaign = typeof delfosCampaigns.$inferSelect;
+export const insertDelfosCampaignSchema = createInsertSchema(delfosCampaigns).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+  currentEquity: true,
+  currentDrawdownPct: true,
+  highWaterMark: true,
+  startedAt: true,
+  endedAt: true,
+  lastRebalanceAt: true,
+  lastAuditAt: true,
+});
+export type InsertDelfosCampaign = z.infer<typeof insertDelfosCampaignSchema>;
+user: one(users, {
+  fields: [delfosCampaigns.userId],
+  references: [users.id],
+}),
+  plan: one(delfosPlans, {
+    fields: [delfosCampaigns.planId],
+    references: [delfosPlans.id],
+  }),
+}));
+
+export type DelfosCampaign = typeof delfosCampaigns.$inferSelect;
+
+// 5. Clusters (Asset Clustering)
+export const delfosClusters = pgTable("delfos_clusters", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  name: varchar("name", { length: 100 }).notNull(), // e.g., "Indices", "Dollar", "Tech"
+  description: text("description"),
+  correlationMatrix: jsonb("correlation_matrix"), // Matrix of correlations within cluster
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export type DelfosCluster = typeof delfosClusters.$inferSelect;
+export const insertDelfosClusterSchema = createInsertSchema(delfosClusters).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type InsertDelfosCluster = z.infer<typeof insertDelfosClusterSchema>;
+
+// 6. Assets (Tradable Instruments)
+export const delfosAssets = pgTable("delfos_assets", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  symbol: varchar("symbol", { length: 20 }).notNull().unique(), // e.g., "WIN", "WDO"
+  clusterId: varchar("cluster_id").references(() => delfosClusters.id),
+
+  // Contract Specs
+  tickSize: decimal("tick_size", { precision: 10, scale: 5 }).notNull(),
+  contractValue: decimal("contract_value", { precision: 15, scale: 2 }).notNull(), // Value per point/tick
+  exchange: varchar("exchange", { length: 50 }).default('B3'),
+
+  isActive: boolean("is_active").default(true),
+
+  // Current State (Updated by VRE)
+  currentRegime: delfosVolatilityRegimeEnum("current_regime").default('normal'),
+  currentVolatility: decimal("current_volatility", { precision: 10, scale: 4 }),
+  lastRegimeUpdate: timestamp("last_regime_update"),
+
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const delfosAssetsRelations = relations(delfosAssets, ({ one, many }) => ({
+  cluster: one(delfosClusters, {
+    fields: [delfosAssets.clusterId],
+    references: [delfosClusters.id],
+  }),
+  marketData: many(delfosMarketData),
+}));
+
+export type DelfosAsset = typeof delfosAssets.$inferSelect;
+export const insertDelfosAssetSchema = createInsertSchema(delfosAssets).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type InsertDelfosAsset = z.infer<typeof insertDelfosAssetSchema>;
+
+// 7. Market Data (OHLCV)
+export const delfosMarketData = pgTable("delfos_market_data", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  assetId: varchar("asset_id").notNull().references(() => delfosAssets.id),
+  timestamp: timestamp("timestamp").notNull(),
+
+  open: decimal("open", { precision: 15, scale: 2 }).notNull(),
+  high: decimal("high", { precision: 15, scale: 2 }).notNull(),
+  low: decimal("low", { precision: 15, scale: 2 }).notNull(),
+  close: decimal("close", { precision: 15, scale: 2 }).notNull(),
+  volume: decimal("volume", { precision: 20, scale: 2 }).notNull(),
+
+  timeframe: varchar("timeframe", { length: 10 }).notNull().default('1m'), // 1m, 5m, 15m, 1h, 1d
+}, (table) => [
+  index("idx_delfos_market_data_asset_time").on(table.assetId, table.timestamp),
+]);
+
+export const delfosMarketDataRelations = relations(delfosMarketData, ({ one }) => ({
+  asset: one(delfosAssets, {
+    fields: [delfosMarketData.assetId],
+    references: [delfosAssets.id],
+  }),
+}));
+
+export type DelfosMarketData = typeof delfosMarketData.$inferSelect;
+export const insertDelfosMarketDataSchema = createInsertSchema(delfosMarketData).omit({
+  id: true,
+});
+export type InsertDelfosMarketData = z.infer<typeof insertDelfosMarketDataSchema>;
+
 export type InsertBackupHistory = z.infer<typeof insertBackupHistorySchema>;
 
 // DRE (Demonstração de Resultado do Exercício) Types

@@ -33,6 +33,9 @@ import {
 } from "@shared/schema";
 import { validateAllocations, calculateAmounts } from "@shared/allocationUtils";
 import { z } from "zod";
+import delfosRoutes from "./routes/delfos.routes";
+import delfosEngineRoutes from "./routes/delfos-engines.routes";
+import delfosTradingRoutes from "./routes/delfos-trading.routes";
 
 /**
  * Converts YYYY-MM-DD string to Date object using UTC timezone
@@ -67,6 +70,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Apply global rate limiter to all API routes
   app.use('/api/', apiLimiter);
   log.info('Global API rate limiter applied to all /api routes');
+
+  // DELFOS V2 Routes
+  app.use("/api/delfos", delfosRoutes);
+  app.use("/api/delfos", delfosEngineRoutes);
+  app.use("/api/delfos", delfosTradingRoutes);
 
 
   // Auth routes
